@@ -12,6 +12,7 @@ import calendar
 import json
 import math
 import os
+import sqlite3
 import sys
 import threading
 import traceback
@@ -36,6 +37,7 @@ ALERTS_PATH = STORAGE_ROOT / "alerts.json"  # 알림함(지출·경고 알림, 3
 GUIDE_PATH = STORAGE_ROOT / "first_run_guide.json"  # 첫 설치 안내 {"done": 권한을 모두 허용했거나 업데이트 설치}
 DUTCH_PATH = STORAGE_ROOT / "dutch_pay.json"  # 더치페이 정보 {거래번호: {"people": 인원, "share": 내 부담액 또는 null}}
 DEFAULT_BUDGET = 1_000_000
+MAX_MONEY = 1_000_000_000_000  # 예산·금액 칸에 적을 수 있는 가장 큰 값(1조원). 너무 큰 수는 화면 계산이 깨진다
 KST = timezone(timedelta(hours=9))
 
 IMPORT_ERROR = None
@@ -72,9 +74,22 @@ ANALYSIS_LOCK = threading.RLock()  # 결제 콜백과 화면(더치페이 저장
 def load_dutch() -> dict:
     try:
         data = json.loads(DUTCH_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    return {tx_id: info for tx_id, info in data.items() if dutch_ok(info)}
+
+
+def dutch_ok(info) -> bool:
+    """더치페이 정보 1건이 읽을 수 있는 모양인지. 깨진 것만 빼고 나머지는 그대로 쓴다."""
+    try:
+        int(info.get("people") or 1)
+        if info.get("share") is not None:
+            int(info["share"])
+        return all(isinstance(f, dict) for f in info.get("friends") or [])
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def save_dutch(data: dict) -> None:
@@ -170,7 +185,7 @@ def guide_should_show() -> bool:
     try:
         if GUIDE_PATH.exists():
             return not json.loads(GUIDE_PATH.read_text(encoding="utf-8")).get("done", False)
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):  # AttributeError: 내용이 {"done": ...} 모양이 아님
         return False
     updated = any(p.exists() for p in (DATA_DIR, ANALYSIS_DIR, SETTINGS_PATH, ALERTS_PATH, DUTCH_PATH))
     save_guide_done(updated)
@@ -268,8 +283,12 @@ def write_budget_setting(value: int) -> None:
     path = ANALYSIS_DIR / "settings.csv"
     rows = []
     if path.exists():
-        with open(path, "r", encoding="utf-8-sig", newline="") as f:
-            rows = [r for r in csv.reader(f) if r and r[0] != "월목표예산"]
+        try:
+            with open(path, "r", encoding="utf-8-sig", newline="") as f:
+                rows = [r for r in csv.reader(f) if r and r[0] != "월목표예산"]
+        except (UnicodeDecodeError, csv.Error):  # 깨진 파일은 옮겨 두고 새로 만든다(앱이 안 켜지지 않게)
+            rows = []
+            path.replace(path.with_name("settings.broken.csv"))
     rows.append(["월목표예산", str(int(value))])
     tmp = path.with_suffix(".csv.tmp")
     with open(tmp, "w", encoding="utf-8", newline="") as f:
@@ -333,13 +352,22 @@ REST_COLOR = "#B8C2D3"
 def load_budget() -> int:
     try:
         value = int(json.loads(SETTINGS_PATH.read_text(encoding="utf-8")).get("budget", DEFAULT_BUDGET))
-        return value if value > 0 else DEFAULT_BUDGET
-    except (FileNotFoundError, ValueError, TypeError, AttributeError):
+        return value if 0 < value <= MAX_MONEY else DEFAULT_BUDGET
+    except (FileNotFoundError, ValueError, TypeError, AttributeError, OverflowError):
         return DEFAULT_BUDGET
 
 
 def save_budget(value: int) -> None:
-    SETTINGS_PATH.write_text(json.dumps({"budget": int(value)}, ensure_ascii=False), encoding="utf-8")
+    tmp = SETTINGS_PATH.with_suffix(".json.tmp")  # 다 쓴 뒤 바꿔치기: 쓰는 도중 꺼져도 예전 예산이 남는다
+    tmp.write_text(json.dumps({"budget": int(value)}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(SETTINGS_PATH)
+
+
+def check_money(amount):
+    """금액이 너무 크면 ValueError."""
+    if amount is not None and amount > MAX_MONEY:
+        raise ValueError("금액이 너무 커요. 1조원까지만 적을 수 있어요.")
+    return amount
 
 
 def manual_category(choice, typed) -> str:
@@ -771,6 +799,12 @@ class BudgetApp:
         self.view_month = (today.year, today.month)
         self.selected = today
         self.ui_data = {"recent_30_days": [], "overspending_count_30_days": 0, "today_transactions": []}
+        self.data_day = today  # ui_data를 만든 날짜. 자정이 지나면 다시 읽는다
+        self._save_late = False  # 저장은 됐지만 화면 반영이 밀린 거래가 있는지
+        self._budget_field = None  # 설정 탭 입력 칸: 적는 중에 화면이 다시 그려져도 내용을 지키려고 남겨 둔다
+        self._manual_fields = None
+        self._settings_list = None  # 지금 보이는 설정 탭 화면과, 그 화면을 만들 때의 상태
+        self._settings_state = None
         self.notifications = None  # 결제 알림 자동 수집(Android에서만 동작)
         self.guide_pending = guide_should_show()  # 첫 설치 안내: 권한을 모두 허용할 때까지
         self._guide_dialog = None
@@ -800,6 +834,36 @@ class BudgetApp:
     def today() -> date:
         return datetime.now(KST).date()
 
+    # ── 자정·밀린 저장 ──
+    def sync_day(self):
+        """날짜가 바뀌었으면 화면을 새 날짜로 다시 그린다."""
+        if self.ready and self.today() != self.data_day:
+            self.render()
+
+    def retry_late(self):
+        """화면 반영이 밀린 거래를 다시 반영한다(성공하면 분석 콜백이 화면을 갱신한다)."""
+        if not self._save_late:
+            return
+        try:
+            res = api.recover_pending_saves_and_callbacks(DATA_DIR) or {}
+            self._save_late = bool(res.get("remaining") or res.get("remaining_csv"))
+        except Exception:
+            traceback.print_exc()
+
+    async def watch(self):
+        while True:
+            await asyncio.sleep(20)
+            try:
+                self.sync_day()
+                if self._save_late:
+                    await asyncio.to_thread(self.retry_late)
+            except Exception:
+                traceback.print_exc()
+
+    def on_lifecycle(self, e):
+        if e.state == ft.AppLifecycleState.RESUME:  # 밤새 뒤에 있던 앱으로 돌아옴
+            self.sync_day()
+
     # ── 파이프라인 ──
     def start(self):
         self.page.add(ft.SafeArea(self.body, expand=True))
@@ -819,6 +883,10 @@ class BudgetApp:
             api.reclassify_unknown_categories(DATA_DIR)
         except Exception:
             traceback.print_exc()  # 실패해도 앱은 그대로 켜지게
+        try:
+            api.export_local_csv(DATA_DIR)  # 수집 CSV가 지워졌거나 잘렸어도 원장(DB)대로 다시 만든다
+        except Exception:
+            traceback.print_exc()
         alert_log.init(ALERTS_PATH)
         self.backfill_transfer_alerts()
         # 경고 알림: 조원 모듈의 저장 폴더를 쓰기 가능한 곳으로(문자열로) 정하고, 100% 단계를 더한다.
@@ -842,8 +910,11 @@ class BudgetApp:
         if waiting.get("sent"):
             check_alarms()
         self.ui_data = data
+        self.data_day = self.today()
         self.ready = True
         self.render()
+        self.page.on_app_lifecycle_state_change = self.on_lifecycle  # 아래 알림 수집기가 이어서 함께 부른다
+        self.page.run_task(self.watch)
         # 결제 알림 → collector.api.on_android_notification → (콜백) 분석 → on_ui_update → 화면 갱신
         self.notifications = NotificationCollector(
             self.page, DATA_DIR,
@@ -1268,6 +1339,7 @@ class BudgetApp:
     def on_ui_update(self, data):
         """analysis_module 가 분석을 마칠 때마다 호출하는 콜백."""
         self.ui_data = data
+        self.data_day = self.today()
         if self.ready:
             self.render()
 
@@ -1284,8 +1356,9 @@ class BudgetApp:
 
     def report(self, res: dict, ok_message: str):
         cb = res.get("callback") or {}
-        if cb.get("remaining"):  # 분석 콜백이 아직 전달되지 않은 건
-            self.toast(f"{ok_message} 분석은 잠시 후 반영돼요.")
+        if cb.get("remaining") or res.get("csv_error"):  # 저장은 됐지만 분석·화면에 아직 반영되지 않은 건
+            self._save_late = True  # watch가 다시 시도한다
+            self.toast(f"{ok_message} 화면에는 잠시 후 반영돼요.")
         else:
             self.toast(ok_message)
 
@@ -1293,9 +1366,13 @@ class BudgetApp:
     def render(self):
         with self.lock:
             self.today_cache = self.today()
-            builders = [self.build_home, self.build_analysis, self.build_history, self.build_settings]
+            if self.ready and self.data_day != self.today_cache:  # 자정이 지남: '오늘' 내역을 새 날짜로 다시 읽는다
+                self.ui_data = analysis_module.get_ui_data(today=self.today_cache.isoformat())
+                self.data_day = self.today_cache
+            builders = [self.build_home, self.build_analysis, self.build_history]
             view = self.screen or ("home" if self.tab == 0 else f"tab{self.tab}")
             start_anim = view == "home" and self._shown_view != "home"
+            stay_settings = view == "tab3" and self._shown_view == "tab3"  # 설정 탭을 보는 중에 다시 그림
             if start_anim:
                 self._donut_gen += 1
                 self._donut_progress = 0.0  # 홈이 새로 보임: 빈 그래프에서 시작
@@ -1319,9 +1396,18 @@ class BudgetApp:
             if self.screen == "alerts":
                 self.body.content = scroller(build(self.build_alerts))
             elif self.screen == "edit":
-                self.body.content = scroller(build(self.build_edit))
+                content, old = build(self.build_edit), self.body.content
+                # 같은 수정 화면이면 그대로 둔다(보던 위치와 키보드가 유지된다)
+                if not (isinstance(old, ft.ListView) and old.controls and old.controls[0] is content):
+                    self.body.content = scroller(content)
             else:
-                self.pager.controls = [scroller(build(fn)) for fn in builders]
+                keep = stay_settings and self._settings_list is not None and self._settings_state == self.settings_state()
+                if keep:  # 결제 알림 등으로 다시 그릴 때: 보던 위치와 적던 칸이 그대로 있도록 설정 화면은 새로 만들지 않는다
+                    self.refresh_manual_time()
+                else:
+                    self._settings_list = scroller(build(self.build_settings))
+                    self._settings_state = self.settings_state()
+                self.pager.controls = [scroller(build(fn)) for fn in builders] + [self._settings_list]
                 self.pager.selected_index = self.tab
                 self.body.content = self.pager
             self.nav.selected_index = self.tab
@@ -2104,9 +2190,22 @@ class BudgetApp:
             update_dutch()
 
         # ── 저장·삭제 ──
-        def save(e):
+        def undo_dutch():
+            """거래 수정이 실패하면 먼저 적어 둔 더치페이를 원래대로 돌린다(지출 금액이 몰래 바뀌지 않게)."""
             try:
-                amount = num(f_amount.value)
+                data = load_dutch()
+                if dutch_old is None:
+                    data.pop(tx_id, None)
+                else:
+                    data[tx_id] = dutch_old
+                save_dutch(data)
+            except Exception:
+                traceback.print_exc()
+
+        def save(e):
+            dutch_written = False
+            try:
+                amount = check_money(num(f_amount.value))
                 if amount is None or amount <= 0:
                     raise ValueError("결제 금액을 1원 이상으로 적어 주세요.")
                 merchant = (f_merchant.value or "").strip()
@@ -2135,6 +2234,7 @@ class BudgetApp:
                     else:
                         data[tx_id] = new_dutch
                     save_dutch(data)
+                    dutch_written = True
                 msg = "수정했어요."
                 if dutch_changed and not new_dutch:
                     msg = "더치페이를 해제했어요."
@@ -2148,16 +2248,22 @@ class BudgetApp:
                     log_csv_delay(res)
                     # DB에 저장됐으면(db_saved) 성공으로 본다. CSV 반영만 늦은 경우는 다음 저장·실행 때 자동 복구된다.
                     if not (res.get("updated") or res.get("db_saved")):
+                        if dutch_written:
+                            undo_dutch()
                         self.toast(res.get("reason", "수정하지 못했어요."), error=True)
                         return
+                    dutch_written = False  # 수정까지 끝났으므로 되돌리지 않는다
                     self.close_edit()
                     self.report(res, msg)
                 else:
                     if spend_changed:
                         refresh_analysis()
+                    dutch_written = False
                     self.close_edit()
                     self.toast(msg)
             except Exception as ex:
+                if dutch_written:
+                    undo_dutch()
                 self.toast(f"수정 실패: {ex}", error=True)
 
         buttons = ft.Column([
@@ -2179,6 +2285,7 @@ class BudgetApp:
                     ok = not api.transaction_exists(DATA_DIR, tx_id)
                     if ok:
                         print("[CSV 반영 지연] 삭제는 완료, CSV는 다음 저장·실행 때 복구:", tx_id)
+                        self._save_late = True
                 if ok and self.screen == "edit":
                     self.close_edit()
                 self.toast("삭제했어요." if ok else "삭제하지 못했어요.", error=not ok)
@@ -2193,9 +2300,54 @@ class BudgetApp:
         ))
 
     # ── 설정 ──
+    def new_manual_fields(self, now) -> dict:
+        """수기 지출 입력 칸 한 벌. data에 처음 값을 적어 두어, 사용자가 고쳤는지 알 수 있게 한다."""
+        def drop(label, value, options, **kw):
+            return ft.Dropdown(label=label, value=value, options=options, expand=True, **kw)
+
+        def on_category(e):
+            f_custom.visible = f_cat.value == ETC
+            f_custom.update()
+
+        f_custom = ft.TextField(label="분류 직접 입력(선택)", hint_text="비워 두면 '기타'로 저장돼요", max_length=12,
+                                width=400)
+        f_cat = drop("분류", ETC, [ft.DropdownOption(c) for c in MANUAL_CATEGORIES], on_select=on_category)
+        fields = {
+            "date": ft.TextField(label="결제일(YYYY-MM-DD)", value=now.strftime("%Y-%m-%d"), expand=True),
+            "time": ft.TextField(label="시각(HH:MM:SS)", value=now.strftime("%H:%M:%S"), expand=True),
+            "amount": ft.TextField(label="금액(원)", keyboard_type=ft.KeyboardType.NUMBER),
+            "merchant": ft.TextField(label="사용처"),
+            "custom": f_custom,
+            "category": f_cat,
+            "method": drop("결제 수단", "현금", [ft.DropdownOption(c) for c in PAY_METHODS]),
+            "online": drop("온라인", "아니오", [ft.DropdownOption(c) for c in ("예", "아니오", "모름")]),
+            "note": drop("비고", "none", [ft.DropdownOption(key=c, text=MANUAL_NOTE_TEXT.get(c, c)) for c in NOTES]),
+        }
+        for f in fields.values():
+            f.data = f.value
+        return fields
+
+    def refresh_manual_time(self):
+        """수기 지출의 날짜·시각을 직접 고치지 않았으면 지금으로 맞춘다."""
+        now = datetime.now(KST)
+        for key, value in (("date", now.strftime("%Y-%m-%d")), ("time", now.strftime("%H:%M:%S"))):
+            field = (self._manual_fields or {}).get(key)
+            if field is not None and field.value == field.data:
+                field.value = field.data = value
+
+    def settings_state(self):
+        """설정 화면에 보이는 값들. 이 값이 그대로면 화면을 새로 만들 필요가 없다."""
+        n = self.notifications
+        return (self.budget, id(self._budget_field), id(self._manual_fields),
+                n and (n.available, n.permission_granted, n.can_prompt))
+
     def build_settings(self):
-        f_budget = ft.TextField(label="월 목표 예산(원)", value=str(self.budget), keyboard_type=ft.KeyboardType.NUMBER,
-                                expand=True)
+        # 적는 중에 결제 알림 등으로 화면이 다시 그려지면 쓰던 칸을 그대로 다시 쓴다.
+        f_budget = self._budget_field
+        if f_budget is None or f_budget.value == f_budget.data:  # data: 처음 값. 같으면 고치지 않은 것
+            f_budget = ft.TextField(label="월 목표 예산(원)", value=str(self.budget), data=str(self.budget),
+                                    keyboard_type=ft.KeyboardType.NUMBER, expand=True)
+            self._budget_field = f_budget
 
         def save_b(e):
             try:
@@ -2205,33 +2357,34 @@ class BudgetApp:
             except ValueError:
                 self.toast("1원 이상의 정수를 입력하세요.", error=True)
                 return
+            if value > MAX_MONEY:
+                self.toast("예산이 너무 커요. 1조원까지만 적을 수 있어요.", error=True)
+                return
+            try:
+                save_budget(value)
+            except OSError:
+                traceback.print_exc()
+                self.toast("예산을 저장하지 못했어요. 저장 공간을 확인하고 다시 해 주세요.", error=True)
+                return
             self.budget = value
-            save_budget(value)
-            write_budget_setting(value)
+            self._budget_field = None
+            try:
+                write_budget_setting(value)
+            except OSError:  # 분석 모듈은 앱 설정 파일의 예산을 먼저 읽으므로 실패해도 계산은 맞다
+                traceback.print_exc()
             check_alarms()  # 예산을 바꿔 이미 단계를 넘었으면 바로 알림
             self.toast(f"목표 예산을 {won(value)}으로 저장했어요.")
             self.render()
 
         now = datetime.now(KST)
-        f_date = ft.TextField(label="결제일(YYYY-MM-DD)", value=now.strftime("%Y-%m-%d"), expand=True)
-        f_time = ft.TextField(label="시각(HH:MM:SS)", value=now.strftime("%H:%M:%S"), expand=True)
-        f_amount = ft.TextField(label="금액(원)", keyboard_type=ft.KeyboardType.NUMBER)
-        f_merchant = ft.TextField(label="사용처")
-        f_custom = ft.TextField(label="분류 직접 입력(선택)", hint_text="비워 두면 '기타'로 저장돼요", max_length=12,
-                                width=400)
-
-        def on_category(e):
-            f_custom.visible = f_cat.value == ETC
-            f_custom.update()
-
-        f_cat = ft.Dropdown(label="분류", value=ETC, options=[ft.DropdownOption(c) for c in MANUAL_CATEGORIES],
-                            expand=True, on_select=on_category)
-        f_method = ft.Dropdown(label="결제 수단", value="현금", options=[ft.DropdownOption(c) for c in PAY_METHODS],
-                               expand=True)
-        f_online = ft.Dropdown(label="온라인", value="아니오",
-                               options=[ft.DropdownOption(c) for c in ("예", "아니오", "모름")], expand=True)
-        f_note = ft.Dropdown(label="비고", value="none", expand=True,
-                             options=[ft.DropdownOption(key=c, text=MANUAL_NOTE_TEXT.get(c, c)) for c in NOTES])
+        fields = self._manual_fields
+        if fields is not None:
+            self.refresh_manual_time()
+        if fields is None or all(f.value == f.data for f in fields.values()):  # 적던 내용이 없음
+            fields = self._manual_fields = self.new_manual_fields(now)
+        f_date, f_time, f_amount = fields["date"], fields["time"], fields["amount"]
+        f_merchant, f_custom, f_cat = fields["merchant"], fields["custom"], fields["category"]
+        f_method, f_online, f_note = fields["method"], fields["online"], fields["note"]
 
         def add(e):
             try:
@@ -2239,7 +2392,7 @@ class BudgetApp:
                     data_dir=DATA_DIR,
                     pay_date=f_date.value,
                     pay_time=f_time.value,
-                    amount=int(str(f_amount.value).replace(",", "").strip()),
+                    amount=check_money(int(str(f_amount.value).replace(",", "").strip())),
                     merchant=f_merchant.value,
                     category=manual_category(f_cat.value, f_custom.value),
                     pay_method=f_method.value,
@@ -2251,7 +2404,12 @@ class BudgetApp:
                 return
             log_csv_delay(res)
             if res.get("accepted") or res.get("db_saved"):  # DB에 저장됐으면 성공(CSV는 자동 복구)
-                self.toast("추가되었습니다")
+                self._manual_fields = None  # 저장했으니 입력 칸을 비운다
+                self.render()
+                if res.get("csv_error") or (res.get("callback") or {}).get("remaining"):
+                    self.report(res, "추가되었습니다.")
+                else:
+                    self.toast("추가되었습니다")
             else:
                 self.toast(res.get("reason", "저장하지 못했어요."), error=True)
 
@@ -2365,12 +2523,30 @@ def main(page: ft.Page):
         ], scroll=ft.ScrollMode.AUTO), expand=True))
         return
 
-    app = BudgetApp(page)
     try:
-        app.start()
-    except Exception:
-        page.add(ft.Text("초기화 실패:\n" + traceback.format_exc(), color=RED, size=11, selectable=True))
-        page.update()
+        BudgetApp(page).start()
+    except Exception as ex:
+        traceback.print_exc()  # 자세한 내용은 로그에만
+        show_start_error(page, ex)
+
+
+def show_start_error(page, ex):
+    """앱을 시작하지 못했을 때 영어 오류 문구 대신 보여 주는 안내."""
+    if isinstance(ex, sqlite3.DatabaseError):
+        title = "지출 기록을 열지 못했어요"
+        text = ("지출 기록 파일이 손상됐거나 다른 곳에서 쓰이고 있어요. 앱을 완전히 닫았다가 다시 열어 주세요.\n"
+                "계속 이 화면이 나오면 개발팀에 알려 주세요. 기록 파일은 지우지 않고 그대로 두었어요.")
+    else:
+        title = "앱을 시작하지 못했어요"
+        text = "앱을 완전히 닫았다가 다시 열어 주세요.\n계속 이 화면이 나오면 개발팀에 알려 주세요."
+    page.navigation_bar = None
+    page.clean()
+    page.add(ft.SafeArea(ft.Container(ft.Column([
+        ft.Icon(ft.Icons.ERROR_OUTLINE, color=RED, size=40),
+        ft.Text(title, size=20, weight=ft.FontWeight.W_800, color=TEXT),
+        ft.Text(text, size=14, color=SUB),
+    ], spacing=12), padding=24), expand=True))
+    page.update()
 
 
 if __name__ == "__main__":
