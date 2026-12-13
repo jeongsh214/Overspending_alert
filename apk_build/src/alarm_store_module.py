@@ -5,6 +5,7 @@ import os
 import threading
 
 LOG_COLUMNS = ["알람 번호", "날짜", "시각", "종류", "대상", "값", "제목", "문구", "결제 내역", "읽음"]
+NEED_COLUMNS = ["날짜", "종류", "대상", "값", "읽음"]   # 없으면 깨진 파일 (옛 기록은 '결제 내역'이 없음)
 
 STORE = {"folder": None, "listener": None}
 LOCK = threading.RLock()
@@ -24,6 +25,7 @@ def read_log():
     if STORE["folder"] is None:
         return rows
     with LOCK:                         # 교체 중에 열면 Windows에서 저장 실패
+        broken = False
         try:
             with open(log_path(), "r", encoding="utf-8") as f:
                 lines = csv.reader(f)
@@ -38,7 +40,36 @@ def read_log():
                     rows.append(row)
         except (FileNotFoundError, StopIteration):
             return []
+        except (UnicodeDecodeError, csv.Error):
+            broken = True              # 글자가 깨짐
+        if not broken:
+            for column in NEED_COLUMNS:
+                if column not in header:
+                    broken = True      # 열 이름이 깨짐
+            text = ""
+            for row in rows:
+                text += "".join(row.values())
+            if "\x00" in text:
+                broken = True          # 저장 도중 꺼짐
+        if broken:
+            try:
+                os.replace(log_path(), broken_path())     # 깨진 파일은 옮겨 두고 새로 시작
+            except OSError:
+                pass                   # 못 옮겨도 다음 저장 때 새 기록으로 바뀜
+            return []
     return rows
+
+
+def broken_path():
+    return STORE["folder"] + "/alarm_log.broken.csv"
+
+
+def to_level(text):
+    """예산 단계 글자 → 숫자. 깨진 값은 0"""
+    text = str(text).strip()
+    if text.isdigit():
+        return int(text)
+    return 0
 
 
 def save_log(rows):
@@ -82,7 +113,7 @@ def highest_budget_level(target):
     highest = 0
     for row in read_log():
         if row["종류"] == "예산" and row["대상"] == target:
-            highest = max(highest, int(row["값"]))
+            highest = max(highest, to_level(row["값"]))
     return highest
 
 
