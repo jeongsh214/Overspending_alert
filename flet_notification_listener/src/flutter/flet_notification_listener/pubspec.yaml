@@ -1,0 +1,25 @@
+name: flet_notification_listener
+description: Android 결제 알림 수신(NotificationListenerService)용 Flet 확장
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+  flutter: ">=3.47.0"
+
+dependencies:
+  flet: ^1.1.4
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: dev.budget.notification_listener
+        pluginClass: NotificationListenerPlugin

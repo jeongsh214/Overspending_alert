@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 계좌이체 "소비인가요?" 팝업 알림(Android 13 이상은 사용자 허용 필요) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application>
+        <!-- 팝업 알림의 '소비예요' / '소비 아니에요' 버튼 -->
+        <receiver
+            android:name="dev.budget.notification_listener.TransferDecisionReceiver"
+            android:exported="false" />
+        <!-- 다른 앱의 알림을 받는 서비스. 사용자가 '알림 접근 허용'을 켜야 동작한다. -->
+        <service
+            android:name="dev.budget.notification_listener.BudgetNotificationListenerService"
+            android:label="과소비 방지 결제 알림 수집"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>
