@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -41,6 +42,21 @@ def _format_partial_cancel_amount(tx_status: str, canceled_amount) -> str:
     return ""
 
 
+# Windows에서는 다른 프로그램(앱의 분석용 CSV 읽기·백신·OneDrive 동기화 등)이 파일을 잠깐 열고 있으면
+# 파일 바꾸기(os.replace)가 PermissionError로 거부된다. 잠깐 기다렸다가 다시 시도한다. (2026-12-13 추가)
+REPLACE_RETRY_WAITS = (0.1, 0.2, 0.3, 0.5, 0.5)  # 처음 1번 + 다시 시도 5번 (최대 약 1.6초)
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for wait in REPLACE_RETRY_WAITS:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(wait)
+    os.replace(src, dst)  # 마지막 시도: 그래도 잠겨 있으면 오류를 그대로 올려 '다음 저장 때 복구'로 넘긴다
+
+
 def _atomic_write_text(target: Path, content: str, encoding: str = "utf-8") -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
@@ -50,7 +66,7 @@ def _atomic_write_text(target: Path, content: str, encoding: str = "utf-8") -> N
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, target)
+        _replace_with_retry(tmp_path, target)
     except Exception:
         if tmp_path.exists():
             try:
@@ -105,7 +121,7 @@ def export_to_csv(
                     )
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_out, out)
+            _replace_with_retry(tmp_out, out)
         except Exception:
             if tmp_out.exists():
                 try:

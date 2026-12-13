@@ -187,6 +187,12 @@ def save_guide_done(done: bool) -> None:
         traceback.print_exc()
 
 
+def log_csv_delay(res: dict) -> None:
+    """DB에는 저장됐지만 CSV 반영이 늦어진 경우, 실제 오류를 로그에 남긴다(화면에는 '저장 실패'로 보이지 않게). (2026-12-13 추가)"""
+    if res and res.get("db_saved") and res.get("csv_error"):
+        print("[CSV 반영 지연]", res.get("tx_id"), res.get("csv_error"))
+
+
 def build_analysis_csv():
     import csv
 
@@ -2139,7 +2145,9 @@ class BudgetApp:
                     msg = "친구에게 모두 받았어요." if total and not left else f"저장했어요. 남은 받을 돈은 {won(left)}이에요."
                 if updates:
                     res = api.update_transaction(DATA_DIR, tx_id, updates)
-                    if not res.get("updated"):
+                    log_csv_delay(res)
+                    # DB에 저장됐으면(db_saved) 성공으로 본다. CSV 반영만 늦은 경우는 다음 저장·실행 때 자동 복구된다.
+                    if not (res.get("updated") or res.get("db_saved")):
                         self.toast(res.get("reason", "수정하지 못했어요."), error=True)
                         return
                     self.close_edit()
@@ -2166,6 +2174,11 @@ class BudgetApp:
             self.page.pop_dialog()
             try:
                 ok = api.delete_transaction(DATA_DIR, tx_id)
+                if not ok:
+                    # False여도 DB에서는 지워졌고 CSV 반영만 늦은 경우가 있다 → 원장에 남았는지로 판단
+                    ok = not api.transaction_exists(DATA_DIR, tx_id)
+                    if ok:
+                        print("[CSV 반영 지연] 삭제는 완료, CSV는 다음 저장·실행 때 복구:", tx_id)
                 if ok and self.screen == "edit":
                     self.close_edit()
                 self.toast("삭제했어요." if ok else "삭제하지 못했어요.", error=not ok)
@@ -2236,7 +2249,8 @@ class BudgetApp:
             except Exception as ex:
                 self.toast(f"입력 오류: {ex}", error=True)
                 return
-            if res.get("accepted"):
+            log_csv_delay(res)
+            if res.get("accepted") or res.get("db_saved"):  # DB에 저장됐으면 성공(CSV는 자동 복구)
                 self.toast("추가되었습니다")
             else:
                 self.toast(res.get("reason", "저장하지 못했어요."), error=True)

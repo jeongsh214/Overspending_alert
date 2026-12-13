@@ -801,6 +801,10 @@ def add_manual_transaction(
     return {
         "accepted": saved_ok,
         "saved": saved_ok,
+        # DB 저장은 이미 끝났다. saved=False는 'CSV 반영이 늦어짐'(다음 저장·실행 때 자동 복구)이라는 뜻이므로,
+        # 화면이 '저장 실패'로 잘못 보이지 않게 db_saved와 실제 오류 문구를 함께 돌려준다. (2026-12-13 추가)
+        "db_saved": True,
+        "csv_error": None if saved_ok else cb_res.get("error"),
         "tx_id": tx_id,
         "change_type": "created",
         "revision": rev,
@@ -935,6 +939,10 @@ def update_transaction(
     return {
         "updated": saved_ok,
         "saved": saved_ok,
+        # DB 저장은 이미 끝났다. saved=False는 'CSV 반영이 늦어짐'(다음 저장·실행 때 자동 복구)이라는 뜻이므로,
+        # 화면이 '저장 실패'로 잘못 보이지 않게 db_saved와 실제 오류 문구를 함께 돌려준다. (2026-12-13 추가)
+        "db_saved": True,
+        "csv_error": None if saved_ok else cb_res.get("error"),
         "tx_id": tx_id,
         "change_type": change_type,
         "revision": new_rev,
@@ -970,6 +978,8 @@ def delete_transaction(
     promo_mode: str = "option2",
     on_transaction_ready: Callable[[str, str, int], None] | None = None,
 ) -> bool:
+    """거래 삭제. False는 '없는 거래' 또는 'DB에서는 지웠지만 CSV 반영이 늦어짐'(다음 저장·실행 때 자동 복구)이다.
+    화면에서는 transaction_exists()로 실제로 지워졌는지 확인한다."""
     paths = get_storage_paths(data_dir)
     init_db(paths["db"])
     with get_conn(paths["db"]) as conn:
@@ -1188,6 +1198,14 @@ def resolve_pending_transfer_by_ref(
     res["found"] = True
     res["transfer"] = item
     return res
+
+
+def transaction_exists(data_dir: str | Path, tx_id: str) -> bool:
+    """원장(DB)에 이 결제 번호가 남아 있는지. 삭제 결과를 화면에 정확히 알리기 위해 쓴다. (2026-12-13 추가)"""
+    paths = get_storage_paths(data_dir)
+    init_db(paths["db"])
+    with get_conn(paths["db"]) as conn:
+        return conn.execute("SELECT 1 FROM transactions WHERE tx_id = ?", (tx_id,)).fetchone() is not None
 
 
 def get_transactions(data_dir: str | Path, include_excluded: bool = False) -> list[dict]:
