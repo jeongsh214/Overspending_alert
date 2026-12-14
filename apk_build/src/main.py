@@ -1,4 +1,4 @@
-"""과소비 방지 앱 — Flet 모바일 UI.
+"""덜씀(과소비 방지 앱) — Flet 모바일 UI.
 
 조사 모델(collector.api) ↔ 분석 모델(analysis_module) ↔ UI 를 연결한다.
 - 거래 등록·수정·삭제: collector.api 의 실제 함수 호출 → DB/CSV 저장
@@ -1831,7 +1831,7 @@ class BudgetApp:
         self.hist_mode = mode
         self.render()
 
-    def day_cell(self, d: date | None, daily, show_amount=True):
+    def day_cell(self, d: date | None, daily):
         if d is None:
             return ft.Container(expand=True, height=56)
         sel = d == self.selected
@@ -1843,8 +1843,9 @@ class BudgetApp:
             border=ft.Border.all(1, BLUE) if d == self.today_cache and not sel else None,
         )
         items = [num, ft.Container(width=5, height=5, border_radius=3, bgcolor=BLUE if amt > 0 else None)]
-        if sel and amt > 0 and show_amount:
-            items.append(ft.Text(short_won(amt), size=9, color=SUB))
+        if amt > 0:  # 선택한 날뿐 아니라 쓴 날마다 금액을 보여 준다(안 쓴 날은 비워 둔다)
+            items.append(ft.Text(short_won(amt), size=9, color=BLUE if sel else SUB, no_wrap=True,
+                                 weight=ft.FontWeight.W_700 if sel else None))
         return ft.Container(ft.Column(items, spacing=2, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
                             expand=True, height=56, on_click=lambda e, dd=d: self.pick_day(dd))
 
@@ -2505,7 +2506,7 @@ class BudgetApp:
 
 
 def main(page: ft.Page):
-    page.title = "과소비 방지"
+    page.title = "덜씀"
     page.bgcolor = BG
     page.padding = 0
     page.theme_mode = ft.ThemeMode.LIGHT
